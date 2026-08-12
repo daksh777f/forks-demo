@@ -1,38 +1,87 @@
 'use strict';
 
 /**
- * FORKS STUB — see decisions/spec.md for the full contract, and your BRIEF.md
- * (dropped into this worktree separately) for your specific assigned approach.
+ * Path C — naive in-process mutex.
  *
- * createStore()
- *   Creates and returns whatever state your implementation needs (a Map, a
- *   database handle, a file path — your call). Called once per test run.
+ * See decisions/spec.md for the full contract and BRIEF.md for the assigned
+ * approach. This is deliberately the simplest reasonable implementation: no
+ * external store, no persistence, no network. State lives in a plain Map held
+ * in the single Node process.
  *
- * handlePayment(store, idempotencyKey, amount, chargeFn)
- *   - store:          whatever createStore() returned
- *   - idempotencyKey: string
- *   - amount:         number, in cents
- *   - chargeFn:       async () => ({ chargeId: string })
- *                      Represents "actually move money." Must be invoked AT MOST
- *                      ONCE per unique idempotencyKey, even under concurrent calls.
+ * Known, accepted limitations of this path (not worked around):
+ *   - State is lost on process restart.
+ *   - State is not shared across multiple processes / instances.
+ *   - The Map grows unboundedly with distinct keys (no eviction here).
  *
- *   Returns: Promise<{ status: 'created' | 'replayed', chargeId: string }>
- *     - 'created' the first time a given idempotencyKey is seen
- *     - 'replayed' for every later call with that same key, returning the SAME
- *       chargeId as the original 'created' response
- *
- *   Must be correct when called concurrently (see test/idempotency.spec.js).
+ * Mechanism:
+ *   For each idempotencyKey we store a Promise that resolves to the chargeId
+ *   produced by the one allowed chargeFn call. The first caller to arrive for
+ *   a key synchronously claims the slot (Map check + Map set happen with no
+ *   `await` in between, so the event loop cannot interleave another caller),
+ *   invokes chargeFn, and returns `{ status: 'created' }`. Every concurrent or
+ *   later caller for that key awaits the same Promise and returns
+ *   `{ status: 'replayed' }` with the identical chargeId.
  */
 
+/**
+ * Creates and returns the in-process state for idempotency tracking.
+ * Called once per test run (and once per real server bootstrap).
+ *
+ * @returns {Promise<Map<string, { promise: Promise<string> }>>}
+ */
 async function createStore() {
-  throw new Error(
-    'not implemented — read decisions/spec.md and your BRIEF.md, then implement createStore()'
-  );
+  // A Map keyed by idempotencyKey. Each value wraps a Promise that resolves
+  // to the chargeId string once the single allowed chargeFn call completes.
+  return new Map();
 }
 
-async function handlePayment(_store, _idempotencyKey, _amount, _chargeFn) {
-  return { status: 'created', chargeId: 'a' };
-}
+/**
+ * Handles an idempotent payment. See decisions/spec.md for the full contract.
+ *
+ * @param {Map<string, { promise: Promise<string> }>} store
+ * @param {string} idempotencyKey
+ * @param {number} amount
+ * @param {() => Promise<{ chargeId: string }>} chargeFn
+ * @returns {Promise<{ status: 'created' | 'replayed', chargeId: string }>}
+ */
+async function handlePayment(store, idempotencyKey, amount, chargeFn) {
+  // Fast path: a slot already exists for this key (in-flight or already
+  // resolved). Await the shared charge result and replay it. Awaiting an
+  // already-resolved Promise yields immediately, so post-completion callers
+  // are handled by this same branch.
+  const existing = store.get(idempotencyKey);
+  if (existing) {
+    const chargeId = await existing.promise;
+    return { status: 'replayed', chargeId };
+  }
 
+  // We are the first caller for this key. The check above and the set below
+  // contain no `await`, so on the single-threaded Node event loop no other
+  // caller can slip in between them — this synchronous stretch is our
+  // in-process "mutex".
+  let resolveChargeId;
+  let rejectChargeId;
+  const promise = new Promise((resolve, reject) => {
+    resolveChargeId = resolve;
+    rejectChargeId = reject;
+  });
+  store.set(idempotencyKey, { promise });
+
+  try {
+    const result = await chargeFn();
+    const chargeId = result.chargeId;
+    // Fulfil the shared promise so everyone awaiting gets the same chargeId.
+    resolveChargeId(chargeId);
+    return { status: 'created', chargeId };
+  } catch (err) {
+    // On failure the charge didn't happen (or its result is unusable). Drop
+    // the slot so a later retry can attempt the charge again rather than
+    // forever replaying a failure. Reject the shared promise so any
+    // in-flight awaiters see the same error as the initiator.
+    store.delete(idempotencyKey);
+    rejectChargeId(err);
+    throw err;
+  }
+}
 
 module.exports = { createStore, handlePayment };
