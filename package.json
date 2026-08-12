@@ -1,0 +1,14 @@
+{
+  "name": "forks-demo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Forks: three blind agent implementations of one idempotency contract, reconciled by a real git merge.",
+  "type": "commonjs",
+  "scripts": {
+    "test": "node --test test/idempotency.spec.js",
+    "bench": "node scripts/bench.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
