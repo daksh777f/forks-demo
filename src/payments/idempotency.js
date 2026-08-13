@@ -79,8 +79,11 @@ async function handlePayment(store, idempotencyKey, amount, chargeFn) {
   // block — get already happened above, and we set here without awaiting in
   // between — is the atomic SETNX: no other async task can interleave.
   let resolvePending;
-  const pending = new Promise((resolve) => {
-    resolvePending = resolve;
+  let rejectPending;
+
+  const pending = new Promise((resolve, reject) => {
+  	resolvePending = resolve;
+  	rejectPending = reject;
   });
   store.set(idempotencyKey, { state: 'pending', promise: pending });
 
@@ -102,7 +105,7 @@ async function handlePayment(store, idempotencyKey, amount, chargeFn) {
     // Release the lock so a genuine retry can proceed; reject the shared
     // promise so waiters see the failure rather than hanging forever.
     store.delete(idempotencyKey);
-    resolvePending(undefined);
+    rejectPending(err);
     throw err;
   }
 }
